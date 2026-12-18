@@ -297,56 +297,113 @@ function inverse3(m) {
     C / det, -(a * h - b * g) / det, (a * e - b * d) / det];
 }
 
-// ---------- Gains d'exposition ----------
+// ---------- Gains de couleur (par canal) ----------
+// Même avec l'exposition verrouillée, de petits écarts de teinte restent d'une photo à l'autre.
+// On compare la couleur moyenne de chaque point commun dans les deux photos, et on cherche, pour chaque
+// canal (rouge, vert, bleu), le gain par photo qui égalise le mieux toutes les zones communes.
 
-function computeGains(N, matches, L0) {
+function computeColorGains(N, matches, images) {
   const SIGMA_N = 10, SIGMA_G = 0.1;
   const pairs = new Map();
   for (const m of matches) {
-    const a = patchMean(L0[m.i], m.px, m.py), b = patchMean(L0[m.j], m.qx, m.qy);
-    if (a < 0 || b < 0) continue;
+    const a = colorMean(images[m.i], m.px, m.py), b = colorMean(images[m.j], m.qx, m.qy);
+    if (!a || !b) continue;
     const key = m.i * 1000 + m.j;
-    const p = pairs.get(key) || { i: m.i, j: m.j, n: 0, a: 0, b: 0 };
-    p.n++; p.a += a; p.b += b; pairs.set(key, p);
+    const p = pairs.get(key) || { i: m.i, j: m.j, n: 0, a: [0, 0, 0], b: [0, 0, 0] };
+    p.n++; for (let c = 0; c < 3; c++) { p.a[c] += a[c]; p.b[c] += b[c]; }
+    pairs.set(key, p);
   }
-  const A = new Array(N * N).fill(0), b = new Array(N).fill(0);
-  for (const p of pairs.values()) {
-    const Ia = p.a / p.n, Ib = p.b / p.n, n = p.n;
-    A[p.i * N + p.i] += n * Ia * Ia / SIGMA_N ** 2;
-    A[p.j * N + p.j] += n * Ib * Ib / SIGMA_N ** 2;
-    A[p.i * N + p.j] -= n * Ia * Ib / SIGMA_N ** 2;
-    A[p.j * N + p.i] -= n * Ia * Ib / SIGMA_N ** 2;
-    for (const k of [p.i, p.j]) { A[k * N + k] += n / SIGMA_G ** 2; b[k] += n / SIGMA_G ** 2; }
+  const out = Array.from({ length: N }, () => [1, 1, 1]);
+  for (let c = 0; c < 3; c++) {
+    const A = new Array(N * N).fill(0), bb = new Array(N).fill(0);
+    for (const p of pairs.values()) {
+      const Ia = p.a[c] / p.n, Ib = p.b[c] / p.n, n = p.n;
+      A[p.i * N + p.i] += n * Ia * Ia / SIGMA_N ** 2;
+      A[p.j * N + p.j] += n * Ib * Ib / SIGMA_N ** 2;
+      A[p.i * N + p.j] -= n * Ia * Ib / SIGMA_N ** 2;
+      A[p.j * N + p.i] -= n * Ia * Ib / SIGMA_N ** 2;
+      for (const k of [p.i, p.j]) { A[k * N + k] += n / SIGMA_G ** 2; bb[k] += n / SIGMA_G ** 2; }
+    }
+    for (let k = 0; k < N; k++) if (A[k * N + k] === 0) { A[k * N + k] = 1; bb[k] = 1; }
+    solve(A, bb, N).forEach((g, k) => { out[k][c] = Math.max(0.6, Math.min(1.6, g || 1)); });
   }
-  for (let k = 0; k < N; k++) if (A[k * N + k] === 0) { A[k * N + k] = 1; b[k] = 1; }
-  return solve(A, b, N).map((g) => Math.max(0.6, Math.min(1.6, g || 1)));
+  return out;
 }
 
-function patchMean(img, x, y) {
-  let s = 0, n = 0;
-  for (let dy = -3; dy <= 3; dy++)
-    for (let dx = -3; dx <= 3; dx++) { const v = bilinear(img, x + dx, y + dy); if (v < 0) return -1; s += v; n++; }
-  return s / n;
+// Couleur moyenne d'un petit carré autour d'un point (coordonnées de l'image d'alignement).
+function colorMean(im, x, y) {
+  const sx = im.cw / im.mw, sy = im.ch / im.mh, cx = x * sx, cy = y * sy, r = Math.max(2, Math.round(3 * sx));
+  const d = im.color, w = im.cw;
+  if (cx - r < 0 || cy - r < 0 || cx + r >= im.cw || cy + r >= im.ch) return null;
+  const s = [0, 0, 0]; let n = 0;
+  for (let yy = Math.round(cy) - r; yy <= Math.round(cy) + r; yy++)
+    for (let xx = Math.round(cx) - r; xx <= Math.round(cx) + r; xx++) {
+      const i = (yy * w + xx) * 4; s[0] += d[i]; s[1] += d[i + 1]; s[2] += d[i + 2]; n++;
+    }
+  return [s[0] / n, s[1] / n, s[2] / n];
 }
 
-// ---------- Rendu équirectangulaire ----------
+// ---------- Basses fréquences ----------
+// Version floue et réduite (1/4) de chaque photo : sert à fondre les couleurs en douceur.
+function lowPass(im) {
+  const W = Math.max(2, Math.ceil(im.cw / 4)), H = Math.max(2, Math.ceil(im.ch / 4));
+  let cur = new Float32Array(W * H * 3);
+  const d = im.color, w = im.cw, h = im.ch;
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const s = [0, 0, 0]; let n = 0;
+      for (let dy = 0; dy < 4; dy++) for (let dx = 0; dx < 4; dx++) {
+        const yy = Math.min(h - 1, y * 4 + dy), xx = Math.min(w - 1, x * 4 + dx), i = (yy * w + xx) * 4;
+        s[0] += d[i]; s[1] += d[i + 1]; s[2] += d[i + 2]; n++;
+      }
+      const o = (y * W + x) * 3; cur[o] = s[0] / n; cur[o + 1] = s[1] / n; cur[o + 2] = s[2] / n;
+    }
+  const r = Math.max(2, Math.round(Math.max(W, H) / 60));
+  for (let pass = 0; pass < 2; pass++) { cur = boxBlur(cur, W, H, r, true); cur = boxBlur(cur, W, H, r, false); }
+  return { w: W, h: H, data: cur };
+}
+
+function boxBlur(src, W, H, r, horizontal) {
+  const out = new Float32Array(src.length);
+  const n = horizontal ? W : H, m = horizontal ? H : W;
+  for (let a = 0; a < m; a++) {
+    for (let c = 0; c < 3; c++) {
+      let acc = 0;
+      const at = (k) => { const kk = Math.max(0, Math.min(n - 1, k)); return horizontal ? src[(a * W + kk) * 3 + c] : src[(kk * W + a) * 3 + c]; };
+      for (let k = -r; k <= r; k++) acc += at(k);
+      for (let k = 0; k < n; k++) {
+        const o = horizontal ? (a * W + k) * 3 + c : (k * W + a) * 3 + c;
+        out[o] = acc / (2 * r + 1);
+        acc += at(k + r + 1) - at(k - r);
+      }
+    }
+  }
+  return out;
+}
+
+// ---------- Rendu équirectangulaire (fondu en deux bandes) ----------
+// - basses fréquences (couleurs, lumière) : moyenne pondérée large → transitions invisibles ;
+// - hautes fréquences (détails) : prises dans UNE seule photo, celle dont on est le plus au centre
+//   → pas d'image dédoublée aux raccords, même si le téléphone a un peu bougé.
 
 function render(images, R, focalNorm, gains, W, yaw0) {
   const H = W / 2, out = new Uint8ClampedArray(W * H * 4), covered = new Uint8Array(W * H);
   const cams = images.map((im, i) => {
     const w = im.cw, h = im.ch, f = focalNorm * Math.max(w, h);
     const halfDiag = Math.atan(Math.hypot(w, h) / 2 / f);
-    return { Rt: transpose(R[i]), fwd: forwardOf(R[i]), cosLim: Math.cos(halfDiag + 1 * DEG), f, w, h, cx: w / 2, cy: h / 2, data: im.color, gain: gains[i] };
+    return { Rt: transpose(R[i]), fwd: forwardOf(R[i]), cosLim: Math.cos(halfDiag + 1 * DEG), f, w, h, cx: w / 2, cy: h / 2, data: im.color, gain: gains[i], low: lowPass(im) };
   });
+  progress('render', 0.02);
   const sinY = new Float32Array(W), cosY = new Float32Array(W);
   for (let x = 0; x < W; x++) { const yaw = yaw0 + ((x + 0.5) / W - 0.5) * 2 * Math.PI; sinY[x] = Math.sin(yaw); cosY[x] = Math.cos(yaw); }
-  const acc = new Float32Array(4);
+  const lowAcc = new Float32Array(3), hi = new Float32Array(3), C = new Float32Array(3), L = new Float32Array(3);
   for (let y = 0; y < H; y++) {
     if (y % 64 === 0) progress('render', y / H);
     const pitch = (0.5 - (y + 0.5) / H) * Math.PI, cp = Math.cos(pitch), sp = Math.sin(pitch);
     for (let x = 0; x < W; x++) {
       const dx = cp * sinY[x], dy = cp * cosY[x], dz = sp;
-      acc[0] = acc[1] = acc[2] = acc[3] = 0;
+      lowAcc[0] = lowAcc[1] = lowAcc[2] = 0; hi[0] = hi[1] = hi[2] = 0;
+      let wsum = 0, best = -1;
       for (let c = 0; c < cams.length; c++) {
         const cam = cams[c], F = cam.fwd;
         if (dx * F[0] + dy * F[1] + dz * F[2] < cam.cosLim) continue;
@@ -356,18 +413,24 @@ function render(images, R, focalNorm, gains, W, yaw0) {
         const u = cam.f * vx / vz + cam.cx - 0.5, v = cam.f * vy / vz + cam.cy - 0.5;
         if (u < 0 || v < 0 || u >= cam.w - 1 || v >= cam.h - 1) continue;
         const wx = 1 - Math.abs(2 * (u + 0.5) / cam.w - 1), wy = 1 - Math.abs(2 * (v + 0.5) / cam.h - 1);
-        let wgt = wx * wy; wgt = wgt * wgt * wgt + 1e-6;
+        const wgt = wx * wy + 1e-6;
+        // pleine résolution
         const x0 = u | 0, y0 = v | 0, fx = u - x0, fy = v - y0, i = (y0 * cam.w + x0) * 4, row = cam.w * 4, d = cam.data;
-        const k = wgt * cam.gain;
-        for (let ch = 0; ch < 3; ch++) {
-          const val = (d[i + ch] * (1 - fx) + d[i + 4 + ch] * fx) * (1 - fy) + (d[i + row + ch] * (1 - fx) + d[i + row + 4 + ch] * fx) * fy;
-          acc[ch] += val * k;
-        }
-        acc[3] += wgt;
+        for (let ch = 0; ch < 3; ch++)
+          C[ch] = (d[i + ch] * (1 - fx) + d[i + 4 + ch] * fx) * (1 - fy) + (d[i + row + ch] * (1 - fx) + d[i + row + 4 + ch] * fx) * fy;
+        // basse fréquence (image réduite au quart)
+        const lo = cam.low, lu = Math.min(lo.w - 1.001, Math.max(0, (u + 0.5) / 4 - 0.5)), lv = Math.min(lo.h - 1.001, Math.max(0, (v + 0.5) / 4 - 0.5));
+        const lx = lu | 0, ly = lv | 0, gx = lu - lx, gy = lv - ly, j = (ly * lo.w + lx) * 3, lrow = lo.w * 3, ld = lo.data;
+        for (let ch = 0; ch < 3; ch++)
+          L[ch] = (ld[j + ch] * (1 - gx) + ld[j + 3 + ch] * gx) * (1 - gy) + (ld[j + lrow + ch] * (1 - gx) + ld[j + lrow + 3 + ch] * gx) * gy;
+        const g = cam.gain;
+        for (let ch = 0; ch < 3; ch++) lowAcc[ch] += wgt * L[ch] * g[ch];
+        wsum += wgt;
+        if (wgt > best) { best = wgt; for (let ch = 0; ch < 3; ch++) hi[ch] = (C[ch] - L[ch]) * g[ch]; }
       }
       const o = (y * W + x) * 4;
-      if (acc[3] > 0) {
-        out[o] = acc[0] / acc[3]; out[o + 1] = acc[1] / acc[3]; out[o + 2] = acc[2] / acc[3]; out[o + 3] = 255;
+      if (wsum > 0) {
+        out[o] = lowAcc[0] / wsum + hi[0]; out[o + 1] = lowAcc[1] / wsum + hi[1]; out[o + 2] = lowAcc[2] / wsum + hi[2]; out[o + 3] = 255;
         covered[y * W + x] = 1;
       }
     }
@@ -481,9 +544,9 @@ function stitch({ images, focalNorm, outW, refine = true }) {
       }
       matches = keep;
     }
-    var gains = stats.refined ? computeGains(N, matches, L0) : new Array(N).fill(1);
+    var gains = stats.refined ? computeColorGains(N, matches, images) : Array.from({ length: N }, () => [1, 1, 1]);
   } else {
-    var gains = new Array(N).fill(1);
+    var gains = Array.from({ length: N }, () => [1, 1, 1]);
   }
   if (!perImage) perImage = images.map((im) => ({ n: 0, err: null, feats: im.feats.length }));
   const newFocalNorm = f / Math.max(mw, mh);
