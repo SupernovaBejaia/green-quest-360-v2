@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Diagnostic caméra 360</title>
+<link rel="stylesheet" href="css/app.css">
+<style>
+  .page { max-width: 680px; }
+  pre { background: #0d0d0d; border: 1px solid #262626; border-radius: 12px; padding: 10px; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; max-height: 50vh; overflow: auto; }
+  video { width: 100%; border-radius: 14px; background: #000; aspect-ratio: 3 / 4; object-fit: cover; }
+  .cams { display: flex; flex-direction: column; gap: 8px; }
+  .cams .btn { justify-content: flex-start; text-align: start; text-transform: none; font-stretch: 100%; }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="top"><div class="title">Diagnostic caméra</div></header>
+  <p class="muted">Cette page teste ce que ton téléphone permet depuis Chrome : les caméras visibles (dont l'ultra grand-angle 0,6x), le zoom, et le verrouillage de l'exposition et de la balance des blancs. Elle ne prend aucune photo et n'enregistre rien sur le téléphone.</p>
+  <button class="btn primary big" id="go">1. Lancer le diagnostic</button>
+  <div class="cams" id="cams"></div>
+  <video id="v" playsinline muted autoplay class="hidden"></video>
+  <p class="muted small" id="hint"></p>
+  <button class="btn primary big hidden" id="send">2. Envoyer le rapport sur le Drive</button>
+  <pre id="out">En attente…</pre>
+</div>
+<script src="js/upload-core.js"></script>
+<script type="module">
+import { CONFIG } from './js/config.js';
+const $ = (id) => document.getElementById(id);
+const report = { ua: navigator.userAgent, date: new Date().toISOString(), screen: { w: screen.width, h: screen.height, dpr: devicePixelRatio }, cameras: [], tests: [] };
+const log = () => { $('out').textContent = JSON.stringify(report, null, 1); };
+const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && o[k] !== undefined).map((k) => [k, o[k]]));
+const CAPS = ['width', 'height', 'aspectRatio', 'frameRate', 'facingMode', 'resizeMode', 'zoom', 'exposureMode', 'exposureTime', 'exposureCompensation', 'iso', 'whiteBalanceMode', 'colorTemperature', 'focusMode', 'focusDistance', 'torch', 'brightness', 'contrast', 'saturation', 'sharpness'];
+let stream = null;
+
+async function openCam(deviceId, extra = {}) {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { deviceId: { exact: deviceId }, width: { ideal: 4000 }, height: { ideal: 3000 }, ...extra } });
+  const track = stream.getVideoTracks()[0];
+  $('v').srcObject = stream; $('v').classList.remove('hidden');
+  await $('v').play().catch(() => {});
+  await new Promise((r) => setTimeout(r, 1200)); // laisser l'auto-exposition se stabiliser
+  return track;
+}
+
+async function probe(dev) {
+  const entry = { label: dev.label, deviceId: dev.deviceId.slice(0, 12) };
+  try {
+    const track = await openCam(dev.deviceId);
+    entry.capabilities = pick(track.getCapabilities?.() || {}, CAPS);
+    entry.settings = pick(track.getSettings(), CAPS);
+    if ('ImageCapture' in window) {
+      try {
+        const ic = new ImageCapture(track);
+        const pc = await ic.getPhotoCapabilities();
+        entry.photoCapabilities = { imageWidth: pc.imageWidth, imageHeight: pc.imageHeight, redEyeReduction: pc.redEyeReduction, fillLightMode: pc.fillLightMode };
+      } catch (e) { entry.photoCapabilities = 'erreur: ' + e.message; }
+    }
+  } catch (e) { entry.error = e.name + ': ' + e.message; }
+  return entry;
+}
+
+// Verrouillage : on mesure l'exposition actuelle, on la fige, puis on vérifie qu'elle ne bouge plus.
+async function lockTest(dev) {
+  const t = { label: dev.label };
+  try {
+    const track = await openCam(dev.deviceId);
+    const caps = track.getCapabilities?.() || {};
+    const before = pick(track.getSettings(), ['exposureMode', 'exposureTime', 'iso', 'whiteBalanceMode', 'colorTemperature']);
+    t.before = before;
+    const adv = {};
+    if (caps.exposureMode?.includes('manual')) {
+      adv.exposureMode = 'manual';
+      if (before.exposureTime) adv.exposureTime = before.exposureTime;
+      if (before.iso) adv.iso = before.iso;
+    }
+    if (caps.whiteBalanceMode?.includes('manual')) {
+      adv.whiteBalanceMode = 'manual';
+      if (before.colorTemperature) adv.colorTemperature = before.colorTemperature;
+    }
+    t.applied = adv;
+    try { await track.applyConstraints({ advanced: [adv] }); t.applyOk = true; } catch (e) { t.applyOk = false; t.applyError = e.name + ': ' + e.message; }
+    await new Promise((r) => setTimeout(r, 1500));
+    t.after = pick(track.getSettings(), ['exposureMode', 'exposureTime', 'iso', 'whiteBalanceMode', 'colorTemperature']);
+    // Zoom minimal (ultra grand-angle via la caméra logique ?)
+    if (caps.zoom) {
+      try { await track.applyConstraints({ advanced: [{ zoom: caps.zoom.min }] }); t.zoomMinOk = true; t.zoomAfter = track.getSettings().zoom; } catch (e) { t.zoomMinOk = false; t.zoomError = e.message; }
+    }
+  } catch (e) { t.error = e.name + ': ' + e.message; }
+  return t;
+}
+
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  $('out').textContent = 'Autorise la caméra…';
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    s.getTracks().forEach((t) => t.stop());
+  } catch (e) { report.permission = e.name; log(); return; }
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  report.devices = devs.map((d) => d.label);
+  for (const d of devs) {
+    $('hint').textContent = 'Test de : ' + d.label;
+    report.cameras.push(await probe(d)); log();
+  }
+  for (const d of devs.filter((x) => /back|arrière|environment|facing back/i.test(x.label) || !/front/i.test(x.label))) {
+    $('hint').textContent = 'Verrouillage : ' + d.label;
+    report.tests.push(await lockTest(d)); log();
+  }
+  // Boutons pour regarder chaque caméra et dire laquelle est la 0,6x
+  $('cams').innerHTML = '<p class="muted small">Touche chaque caméra pour voir son image. Repère celle qui montre le plus large (0,6x), puis touche « C\'est celle-là ».</p>';
+  devs.forEach((d, i) => {
+    const b = document.createElement('button'); b.className = 'btn ghost'; b.textContent = `Voir la caméra ${i + 1} : ${d.label}`;
+    b.onclick = async () => {
+      await openCam(d.deviceId);
+      $('hint').innerHTML = `Caméra ${i + 1} affichée. <button class="btn small" id="mark">C'est celle-là (0,6x)</button>`;
+      $('mark').onclick = () => { report.ultraWideChosen = d.label; log(); $('hint').textContent = 'Noté : ' + d.label; };
+    };
+    $('cams').appendChild(b);
+  });
+  $('hint').textContent = 'Diagnostic terminé.';
+  $('send').classList.remove('hidden');
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+};
+
+$('send').onclick = async () => {
+  $('send').disabled = true;
+  try {
+    const core = window.GQUploadCore;
+    const json = JSON.stringify(report, null, 1);
+    const data = btoa(unescape(encodeURIComponent(json)));
+    await core.call({ uploadUrl: CONFIG.uploadUrl, uploadKey: CONFIG.uploadKey }, { action: 'file', participant: '_Diagnostics', folder: 'Caméra ' + new Date().toISOString().slice(0, 16).replace('T', ' '), subfolder: '', name: 'diagnostic.json', mime: 'application/json', data });
+    $('send').textContent = 'Rapport envoyé ✓';
+  } catch (e) { $('send').textContent = 'Échec de l\'envoi : ' + e.message; $('send').disabled = false; }
+};
+</script>
+</body>
+</html>
