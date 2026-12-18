@@ -207,7 +207,8 @@ class CaptureActivity : AppCompatActivity() {
             val shortFov = 2 * atan(shortMm / 2 / fl / zMin)
             Cand(info, longFov, shortFov, zMin, "camera ${c2.cameraId} f=${"%.2f".format(fl)}mm zoom=$zMin")
         }
-        return cands.maxByOrNull { it.longFov }
+        cands.forEach { android.util.Log.i("GQ360", "objectif ${it.label} champ ${"%.0f".format(Math.toDegrees(it.longFov))}° x ${"%.0f".format(Math.toDegrees(it.shortFov))}°") }
+        return cands.maxByOrNull { it.longFov }.also { android.util.Log.i("GQ360", "choisi : ${it?.label}") }
     }
 
     private fun startCamera() {
@@ -246,7 +247,9 @@ class CaptureActivity : AppCompatActivity() {
                 .setFlashMode(ImageCapture.FLASH_MODE_OFF)
                 .setJpegQuality(95)
                 .setTargetRotation(Surface.ROTATION_0)
-                .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(ratio).setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY).build())
+                // 12 Mpx (4000 × 3000) : pleine définition du 0,6x, sans les fichiers géants du capteur 200 Mpx.
+                .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(ratio)
+                    .setResolutionStrategy(ResolutionStrategy(android.util.Size(4000, 3000), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)).build())
             // Correction de la déformation de l'ultra grand-angle, si l'objectif la propose.
             val modes = Camera2CameraInfo.from(cand.info).getCameraCharacteristic(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)
             if (modes?.contains(CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY) == true)
@@ -312,6 +315,15 @@ class CaptureActivity : AppCompatActivity() {
         dirs = targets.map { Geo.dir(refYaw + it.yaw, it.pitch) }
         retakeTargets?.let { rt -> targets.indices.filter { it !in rt }.forEach { captured += it } }
         overlay.targets = targets; overlay.dirs = dirs; overlay.focalNorm = focalNorm
+        // Version de test uniquement : appui long = prise forcée du point suivant (tests à distance par câble).
+        if (0 != (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)) {
+            overlay.setOnLongClickListener {
+                val r = OrientationKeeper.rcw
+                val i = targets.indices.firstOrNull { it !in captured }
+                if (r != null && i != null && !busy) shoot(i, r)
+                true
+            }
+        }
         finishBtn.isEnabled = retakeTargets != null
         running = true
         ui.post(loop)
