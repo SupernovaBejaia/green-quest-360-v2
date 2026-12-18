@@ -3,3 +3,8 @@ node_modules/
 tools/hd_bot/.venv/
 __pycache__/
 app/test/_hard/
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/assets/www/

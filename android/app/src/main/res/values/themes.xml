@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GQ360" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#050505</item>
+        <item name="android:statusBarColor">#050505</item>
+        <item name="android:navigationBarColor">#050505</item>
+        <item name="colorPrimary">#E8100C</item>
+        <item name="colorAccent">#E8100C</item>
+    </style>
+    <style name="Theme.GQ360.Capture" parent="Theme.GQ360">
+        <item name="android:windowBackground">#000000</item>
+    </style>
+</resources>

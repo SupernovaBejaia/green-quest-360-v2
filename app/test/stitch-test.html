@@ -48,9 +48,11 @@ for (const t of targets) {
   const gray = new Uint8Array(mw * mh);
   for (let i = 0; i < mw * mh; i++) gray[i] = 0.299 * g.data[4 * i] + 0.587 * g.data[4 * i + 1] + 0.114 * g.data[4 * i + 2];
   // exposition variable selon la photo
-  const gain = 1 + rnd() * 0.12;
-  for (let i = 0; i < col.data.length; i += 4) { col.data[i] *= gain; col.data[i + 1] *= gain; col.data[i + 2] *= gain; }
-  for (let i = 0; i < gray.length; i++) gray[i] = Math.min(255, gray[i] * gain);
+  // exposition ET teinte différentes selon la photo (balance des blancs non verrouillée)
+  const CAST = parseFloat(params.get('cast') ?? '0.10');
+  const gr = 1 + rnd() * 0.12 + rnd() * CAST, gg = 1 + rnd() * 0.12, gb = 1 + rnd() * 0.12 - rnd() * CAST;
+  for (let i = 0; i < col.data.length; i += 4) { col.data[i] *= gr; col.data[i + 1] *= gg; col.data[i + 2] *= gb; }
+  for (let i = 0; i < gray.length; i++) gray[i] = Math.min(255, gray[i] * (0.299 * gr + 0.587 * gg + 0.114 * gb));
   images.push({ mw, mh, gray, cw, ch, color: col.data, R: Rsensor, Rtrue });
 }
 log(`Vues générées : ${images.length} en ${Math.round(performance.now() - t0)} ms (bruit ${NOISE / DEG}°, erreur focale ${FOCAL_ERR * 100}%)`);

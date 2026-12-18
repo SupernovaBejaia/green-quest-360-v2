@@ -8,6 +8,11 @@ import { uploadPending, onUploadChange, uploadConfigured, startAutoUpload, testC
 import { DEFAULT_FOV_LONG, focalNormFromFov, makeTargets } from './targets.js';
 
 const SIM = new URLSearchParams(location.search).has('sim');
+// App Android native : la prise de vue est faite par le téléphone lui-même (ultra grand-angle 0,6x,
+// exposition et couleur figées, vraies photos pleine résolution). Le reste de l'app est identique.
+const NATIVE = !!window.GQNative;
+const orientSession = () => (NATIVE ? (Number(window.GQNative.orientationSession()) || null) : orientationSession());
+const releaseOrient = () => { if (NATIVE) window.GQNative.releaseOrientation(); else releaseOrientation(); };
 const app = document.getElementById('app');
 let viewer = null;
 
@@ -149,6 +154,7 @@ function statusText(c) {
 }
 
 function installHint() {
+  if (NATIVE) return '';
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   if (standalone) return '';
   const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
@@ -167,13 +173,14 @@ function screenNew() {
       <header class="top"><button class="icon" id="back">‹</button><div class="title">${t('tipsTitle')}</div><span></span></header>
       <p class="muted">${t('tipsIntro')}</p>
       <div class="tip-list">
-        ${TIPS.map((k, i) => `<div class="tip"><div class="tip-ic">${TIP_ICONS[i]}</div><div><div class="tip-t">${t(k + '_t')}</div><div class="tip-d">${t(k + '_d')}</div>
+        ${TIPS.map((k, i) => `<div class="tip"><div class="tip-ic">${TIP_ICONS[i]}</div><div><div class="tip-t">${t(k + '_t')}</div><div class="tip-d">${t(NATIVE && t(k + '_dn') !== k + '_dn' ? k + '_dn' : k + '_d')}</div>
           ${i === 0 ? `<div class="howto-img" aria-hidden="true">${pivotSvg()}</div>` : ''}</div></div>`).join('')}
       </div>
       <button class="btn primary big sticky" id="start">${t('start')}</button>
     </div>`;
   $('#back').onclick = screenHome;
   $('#start').onclick = () => {
+    if (NATIVE) { startGps(); nativeCapture({}); return; }
     // Doit être déclenché directement par le geste (exigence iOS)
     const perm = SIM ? Promise.resolve('granted') : requestMotionPermission();
     startGps();
@@ -189,12 +196,13 @@ const TIPS = ['tipPivot', 'tipUpright', 'tipDistance', 'tipAim', 'tipStill', 'ti
 const TIP_ICONS = ['🔄', '📱', '📏', '🎯', '🚶', '☀️', '📍', '⏳'];
 
 function pivotSvg() {
-  return `<svg viewBox="0 0 220 110" width="220" height="110">
-    <circle cx="110" cy="55" r="40" fill="none" stroke="currentColor" stroke-dasharray="4 5" opacity=".5"/>
-    <rect x="103" y="42" width="14" height="26" rx="3" fill="#e8100c"/>
-    <circle cx="110" cy="55" r="3" fill="#fff"/>
-    <g fill="currentColor" opacity=".85"><ellipse cx="110" cy="100" rx="9" ry="5"/><ellipse cx="66" cy="78" rx="9" ry="5" transform="rotate(50 66 78)"/><ellipse cx="154" cy="78" rx="9" ry="5" transform="rotate(-50 154 78)"/></g>
-    <path d="M150 24 A48 48 0 0 1 160 62" fill="none" stroke="#a9c25d" stroke-width="3" marker-end="url(#a)"/>
+  return `<svg viewBox="0 0 220 120" width="220" height="120">
+    <circle cx="110" cy="60" r="34" fill="none" stroke="currentColor" stroke-dasharray="4 5" opacity=".45"/>
+    <circle cx="110" cy="60" r="13" fill="currentColor" opacity=".85"/>
+    <g fill="currentColor" opacity=".6"><ellipse cx="103" cy="80" rx="5" ry="8"/><ellipse cx="117" cy="80" rx="5" ry="8"/></g>
+    <rect x="104" y="30" width="12" height="18" rx="2.5" fill="#e8100c"/>
+    <path d="M150 30 A48 48 0 0 1 158 78" fill="none" stroke="#a9c25d" stroke-width="3" marker-end="url(#a)"/>
+    <path d="M70 90 A48 48 0 0 1 62 42" fill="none" stroke="#a9c25d" stroke-width="3" marker-end="url(#a)"/>
     <defs><marker id="a" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10z" fill="#a9c25d"/></marker></defs>
   </svg>`;
 }
@@ -208,11 +216,43 @@ async function screenCapture(meta) {
   const cap = new CaptureScreen(app, {
     sim: simMod,
     focalNorm: getFocal(),
-    onCancel: () => { releaseOrientation(); document.body.classList.remove('fullscreen'); screenHome(); },
-    onError: (msg) => { releaseOrientation(); document.body.classList.remove('fullscreen'); screenHome().then(() => toast(msg, 7000)); },
+    onCancel: () => { releaseOrient(); document.body.classList.remove('fullscreen'); screenHome(); },
+    onError: (msg) => { releaseOrient(); document.body.classList.remove('fullscreen'); screenHome().then(() => toast(msg, 7000)); },
     onFinish: (res) => { document.body.classList.remove('fullscreen'); processCapture(id, meta, res); },
   });
   await cap.start();
+}
+
+// ---------- Capture native (app Android) ----------
+// Le téléphone prend les photos, puis renvoie leur liste ; on les copie dans l'app et on assemble.
+function nativeCapture(meta, retakeOf = null) {
+  const id = retakeOf ? retakeOf.id : uid();
+  window.__gqNativeResult = async (json) => {
+    window.__gqNativeResult = null;
+    if (!json) { if (retakeOf) screenDetail(retakeOf.id); else { releaseOrient(); screenHome(); } return; }
+    const r = JSON.parse(json);
+    app.innerHTML = `<div class="page center"><div class="spinner"></div><p class="muted">${t('st_prepare')}</p></div>`;
+    const fresh = [];
+    for (const s of r.shots) fresh.push({ ...s, blob: await (await fetch('/shots/' + s.file)).blob() });
+    let shots = fresh;
+    let base = { sim: false, refYaw: r.refYaw, session: r.session, targets: r.targets, focalNorm: r.focalNorm, exposure: r.exposure, camera: r.camera, nativeId: r.captureId };
+    if (retakeOf) {
+      const byTarget = new Map(fresh.map((s) => [s.target, s]));
+      shots = [];
+      for (let i = 0; i < retakeOf.shots.length; i++) {
+        const s = retakeOf.shots[i];
+        if (!byTarget.has(s.target)) shots.push({ ...s, blob: await getBlob(`${retakeOf.id}/shot_${i}`) });
+      }
+      shots.push(...byTarget.values());
+      base = { ...base, refYaw: retakeOf.refYaw, session: retakeOf.session, targets: retakeOf.targets, exposure: retakeOf.exposure || r.exposure,
+        camera: retakeOf.camera || r.camera, focalNorm: retakeOf.focalNorm || r.focalNorm, createdAt: retakeOf.createdAt, retakes: (retakeOf.retakes || 0) + 1 };
+      await deleteCapture(retakeOf.id);
+    }
+    processCapture(id, meta, { shots, ...base });
+  };
+  const opts = { captureId: id, lang: getLang() };
+  if (retakeOf) opts.retake = { targets: retakeOf.weak, refYaw: retakeOf.refYaw, exposure: retakeOf.exposure || null };
+  window.GQNative.startCapture(JSON.stringify(opts));
 }
 
 // ---------- Assemblage ----------
@@ -235,15 +275,21 @@ async function processCapture(id, meta, res) {
     meta: { ...meta, participant: p.name || '', team: p.team || '' },
     shots: res.shots.map((s) => ({ R: s.R, w: s.w, h: s.h, target: s.target, t: s.t, sharp: s.sharp, blurry: s.blurry })),
     sim: res.sim, refYaw: res.refYaw, session: res.session, retakes: res.retakes || 0,
+    targets: res.targets || null, exposure: res.exposure || null, camera: res.camera || null,
   };
   for (let i = 0; i < res.shots.length; i++) await putBlob(`${id}/shot_${i}`, res.shots[i].blob);
   await saveCapture(capture);
+  if (NATIVE && res.nativeId) window.GQNative.deleteShots(res.nativeId);
+  // Focale : celle affinée lors des photos précédentes avec le même objectif, sinon l'estimation du téléphone.
+  const focalKey = res.camera ? 'gq2_focal_' + res.camera.label : null;
+  let focal0 = getFocal();
+  try { focal0 = (focalKey && parseFloat(localStorage.getItem(focalKey))) || res.focalNorm || getFocal(); } catch {}
 
   const weights = { prepare: [0, 0.15], features: [0.15, 0.2], match: [0.2, 0.55], optimize: [0.55, 0.62], render: [0.62, 0.97] };
   const fill = $('.bar-fill'), stage = $('#stage');
   try {
     const out = await stitchShots(res.shots, {
-      focalNorm: getFocal(), outW: CONFIG.panoWidth,
+      focalNorm: focal0, outW: NATIVE ? 6144 : CONFIG.panoWidth,
       onProgress: (st, f) => { const [a, b] = weights[st] || [0, 1]; fill.style.width = `${Math.round((a + (b - a) * f) * 100)}%`; stage.textContent = t('st_' + st); },
     });
     const fix = await fixP;
@@ -257,7 +303,9 @@ async function processCapture(id, meta, res) {
     capture.weak = weakShots(capture);
     capture.status = 'review';
     await saveCapture(capture);
-    if (out.stats.refined && !res.sim) setFocal(out.focalNorm);
+    if (out.stats.refined && !res.sim) {
+      if (focalKey) { try { localStorage.setItem(focalKey, String(out.focalNorm)); } catch {} } else setFocal(out.focalNorm);
+    }
     try { wake?.release(); } catch {}
     screenReview(capture, enc.canvas);
   } catch (e) {
@@ -276,7 +324,8 @@ async function restitch(id) {
   const shots = [];
   for (let i = 0; i < c.shots.length; i++) shots.push({ ...c.shots[i], blob: await getBlob(`${id}/shot_${i}`) });
   await deleteCapture(id);
-  processCapture(id, {}, { shots, sim: c.sim, refYaw: c.refYaw, session: c.session, createdAt: c.createdAt, retakes: c.retakes });
+  processCapture(id, {}, { shots, sim: c.sim, refYaw: c.refYaw, session: c.session, createdAt: c.createdAt, retakes: c.retakes,
+    targets: c.targets, exposure: c.exposure, camera: c.camera, focalNorm: c.camera ? c.focalNorm : undefined });
 }
 
 // Contrôle qualité après assemblage : quelles photos sont mal raccordées ?
@@ -289,7 +338,7 @@ function weakShots(c) {
   if (!c.stitch?.refined) return [];
   const out = [];
   c.shots.forEach((s) => {
-    const tg = TARGETS[s.target];
+    const tg = (c.targets || TARGETS)[s.target];
     if (!tg || tg.ring === 3) return;
     const q = s.q || {};
     const misaligned = q.err != null && q.err > 2.0;
@@ -300,6 +349,7 @@ function weakShots(c) {
 }
 
 async function startRetake(c) {
+  if (NATIVE) { cleanupViewer(); nativeCapture({}, c); return; }
   document.body.classList.add('fullscreen');
   const simMod = SIM ? await import('./sim.js') : null;
   const cap = new CaptureScreen(app, {
@@ -328,7 +378,7 @@ function screenReview(c, canvas) {
   cleanupViewer();
   const partial = !c.stitch?.refined;
   // La reprise ciblée n'est possible que tant que le capteur n'a pas été coupé (même repère).
-  const canRetake = c.weak?.length && c.weak.length <= 8 && orientationSession() && orientationSession() === c.session;
+  const canRetake = c.weak?.length && c.weak.length <= 8 && orientSession() && orientSession() === c.session;
   app.innerHTML = `
     <div class="page">
       <header class="top"><span></span><div class="title">${t('result')}</div><span></span></header>
@@ -347,11 +397,11 @@ function screenReview(c, canvas) {
       </div>
     </div>`;
   try { viewer = new PanoViewer($('#pv')); viewer.setImage(canvas); } catch (e) { console.warn(e); }
-  $('#redo').onclick = async () => { releaseOrientation(); await deleteCapture(c.id); screenNew(); };
+  $('#redo').onclick = async () => { releaseOrient(); await deleteCapture(c.id); screenNew(); };
   const rt = $('#retake');
   if (rt) rt.onclick = () => { cleanupViewer(); startRetake(c); };
   $('#save').onclick = async () => {
-    releaseOrientation();
+    releaseOrient();
     c.status = 'ready';
     await saveCapture(c);
     toast(t('saved'), 4000);
@@ -380,7 +430,7 @@ async function screenDetail(id) {
       <div class="row gap wrap">
         ${c.status === 'review' ? `<button class="btn primary grow" id="save">${t('save')}</button>` : ''}
         ${c.status !== 'sent' && c.status !== 'review' && uploadConfigured() ? `<button class="btn primary grow" id="send" ${navigator.onLine ? '' : 'disabled'}>${t('send')}</button>` : ''}
-        <button class="btn ghost" id="dl">${t('download')}</button>
+        ${NATIVE ? '' : `<button class="btn ghost" id="dl">${t('download')}</button>`}
         <button class="btn danger" id="del">${t('delete')}</button>
       </div>
     </div>`;
@@ -396,7 +446,7 @@ async function screenDetail(id) {
   if (save) save.onclick = async () => { c.status = 'ready'; await saveCapture(c); uploadPending(); screenDetail(id); };
   const send = $('#send');
   if (send) send.onclick = async () => { send.disabled = true; if (c.status === 'error') { c.status = 'ready'; await saveCapture(c); } uploadPending().then(() => screenDetail(id)); };
-  $('#dl').onclick = () => {
+  if ($('#dl')) $('#dl').onclick = () => {
     if (!blob) return;
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = panoFileName(c);
@@ -450,11 +500,17 @@ async function main() {
     if (st) st.textContent = statusText(c);
   });
   const FORCE_SW = new URLSearchParams(location.search).has('sw');
-  if ('serviceWorker' in navigator && ((!SIM && location.hostname !== 'localhost') || FORCE_SW)) {
+  if (!NATIVE && 'serviceWorker' in navigator && ((!SIM && location.hostname !== 'localhost') || FORCE_SW)) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
   // Envoi terminé en arrière-plan par le service worker : on rafraîchit la liste.
   navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'uploaded' && app.querySelector('#list')) screenHome(); });
+  // Bouton retour d'Android : revenir à l'accueil plutôt que quitter l'app
+  window.__gqBack = () => {
+    if (app.querySelector('#list') || document.body.classList.contains('fullscreen')) return false;
+    if (app.querySelector('.spinner')) return true; // assemblage en cours : on ne quitte pas
+    screenHome(); return true;
+  };
   askPersistence();
   startAutoUpload();
   // Aperçus pour le développement local : /?demo&lang=ar#new
