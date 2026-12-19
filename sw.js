@@ -3,7 +3,7 @@
 // Les caches sont partagés avec la V1 (même domaine github.io) : on ne touche qu'aux caches V2.
 importScripts('js/upload-core.js');
 const PREFIX = 'gq360v2-';
-const VERSION = PREFIX + '2';
+const VERSION = PREFIX + '3';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/capture.js', 'js/config.js', 'js/db.js', 'js/i18n.js', 'js/jpeg-meta.js',
