@@ -41,8 +41,8 @@ export function uploadPending() {
   return running;
 }
 
-// App native : 22 photos de 12 Mpx ≈ 100 Mo par photo 360 → sources non envoyées par défaut (option dans les Réglages).
-const defaultSources = () => (window.GQNative ? false : CONFIG.sendSourcesDefault);
+// Les photos sources sont toujours envoyées par défaut : Mehdi les retravaille ensuite (≈ 100 Mo par photo 360 en natif).
+const defaultSources = () => CONFIG.sendSourcesDefault;
 export function getSendSources() {
   try { const v = localStorage.getItem('gq2_sources'); return v == null ? defaultSources() : v === '1'; } catch { return defaultSources(); }
 }
