@@ -100,7 +100,8 @@
       if (c.uploaded[f.name]) { await step(); return; }
       const blob = await db.getBlob(f.key);
       if (!blob) { await step(); return; }
-      const r = await call(cfg, Object.assign({ action: 'file', subfolder: f.dir || '', name: f.name, mime: f.mime, data: await blobToBase64(blob) }, base));
+      // 5 min par fichier : une source de 12 Mpx (≈ 8 Mo) peut prendre plus d'une minute sur une connexion moyenne.
+      const r = await call(cfg, Object.assign({ action: 'file', subfolder: f.dir || '', name: f.name, mime: f.mime, data: await blobToBase64(blob) }, base), 300000);
       c.uploaded[f.name] = r.url || true;
       if (f.main) c.remote = { panoUrl: r.url, folderUrl: r.folderUrl };
       await step();
